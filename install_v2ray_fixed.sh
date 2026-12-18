@@ -41,31 +41,14 @@ OS=`hostnamectl | grep -i system | cut -d: -f2`
 checkv4v6(){
     v6=$(curl -s6m8 api64.ipify.org -k)
     v4=$(curl -s4m8 api64.ipify.org -k)
-}
 
-# Resolve a hostname through the system resolver (no dependency on ipget.net).
-# Prints one IP address per line; supports both IPv4 and IPv6.
-resolveDomainIPs() {
-    local domain="$1"
-    local result=""
-
-    if command -v getent >/dev/null 2>&1; then
-        result=$(getent ahosts "$domain" 2>/dev/null | awk '{print $1}' | awk '!seen[$0]++')
+    # 获取服务器当前公网出口IP；在 WARP 检测分支中，此函数会在临时关闭 WARP 后执行。
+    IP=$(curl -s --max-time 10 https://ifconfig.me/ip | tr -d '[:space:]')
+    if [[ -z "$IP" ]]; then
+        colorEcho $RED " 获取服务器公网IP失败，请检查服务器网络或 https://ifconfig.me/ip 是否可访问"
+        exit 1
     fi
-
-    # Fallback for systems where getent cannot resolve the hostname.
-    if [[ -z "$result" ]] && command -v dig >/dev/null 2>&1; then
-        result=$(
-            {
-                dig +short A "$domain" 2>/dev/null
-                dig +short AAAA "$domain" 2>/dev/null
-            } | awk '/^[0-9a-fA-F:.]+$/ && /[0-9]/' | awk '!seen[$0]++'
-        )
-    fi
-
-    printf '%s\\n' "$result" | sed '/^[[:space:]]*$/d'
 }
-
 colorEcho $YELLOW "正在检查VPS的IP配置环境, 请稍等..." && sleep 1
 WgcfIPv4Status=$(curl -s4m8 https://www.cloudflare.com/cdn-cgi/trace -k | grep warp | cut -d= -f2)
 WgcfIPv6Status=$(curl -s6m8 https://www.cloudflare.com/cdn-cgi/trace -k | grep warp | cut -d= -f2)
@@ -80,10 +63,7 @@ else
     if [[ -z $v4 && -n $v6 ]]; then
         colorEcho $GREEN "检测到为纯IPv6 VPS, 已自动添加DNS64解析服务器"
         echo -e "nameserver 2a01:4f8:c2c:123f::1" > /etc/resolv.conf
-		IP=$v6
 		ipv6Status="on"
-		else
-		IP=$v4
     fi
 fi
 sleep 3
@@ -320,17 +300,33 @@ getData() {
             CERT_FILE="/etc/v2ray/${DOMAIN}.pem"
             KEY_FILE="/etc/v2ray/${DOMAIN}.key"
         else
-            resolve="$(resolveDomainIPs "$DOMAIN")"
-            if ! printf '%s\\n' "$resolve" | grep -Fxq -- "$IP"; then
-                colorEcho ${BLUE}  "${DOMAIN} DNS解析结果："
-                if [[ -n "$resolve" ]]; then
-                    printf '%s\\n' "$resolve"
-                else
-                    colorEcho ${YELLOW} " 未能通过系统DNS解析该域名，请检查DNS设置或安装 bind-utils/dnsutils"
-                fi
-                colorEcho ${RED}  " 域名未解析到当前服务器IP(${IP})!"
+            # 根据 ifconfig.me 返回的公网IP地址类型，选择对应的 ping 协议族。
+            if [[ "$IP" == *:* ]]; then
+                PING_FAMILY="-6"
+            else
+                PING_FAMILY="-4"
+            fi
+
+            # ping 即使收不到 ICMP 回包，也会先输出 DNS 解析到的地址；
+            # 因此这里只提取 ping 首行括号中的 IP，不依赖 ping 成功收到回包。
+            DOMAIN_IP=$(ping "$PING_FAMILY" -c 1 -W 3 "$DOMAIN" 2>&1 \
+                | sed -n '1s/^[^(]*(\([^)]*\)).*/\1/p' \
+                | tr -d '[:space:]')
+
+            colorEcho ${BLUE}  "${DOMAIN} ping解析结果："
+            if [[ -n "$DOMAIN_IP" ]]; then
+                echo "$DOMAIN_IP"
+            else
+                colorEcho ${YELLOW} " ping 未能解析该域名，请检查域名DNS和服务器网络"
+                colorEcho ${RED}  " 域名未解析到当前服务器公网IP(${IP})!"
                 exit 1
             fi
+
+            if [[ "$DOMAIN_IP" != "$IP" ]]; then
+                colorEcho ${RED}  " 域名解析IP(${DOMAIN_IP})与服务器公网IP(${IP})不一致！"
+                exit 1
+            fi
+
             colorEcho ${GREEN} " DNS解析验证通过：${DOMAIN} -> ${IP}"
         fi
     fi
