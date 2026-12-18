@@ -15,13 +15,41 @@ V2ray多合一脚本，支持VMESS+websocket+TLS+Nginx、VLESS+TCP+XTLS、VLESS+
 <li>TROJAN</li>
 <li>TROJAN+XTLS(推荐)</li>
 <br>
-<p>安装方法：</p>
+
+# 修复版
+
+```
+bash <(curl -sL https://raw.githubusercontent.com/funet8/v2ray/refs/heads/main/install_v2ray_fixed.sh)
+
+ V2ray一键脚本，运行之前请确认如下条件已经具备：
+  1. 一个伪装域名
+  2. 伪装域名DNS解析指向当前服务器ip（X.X.X.X）
+  3. 如果/root目录下有 v2ray.pem 和 v2ray.key 证书密钥文件，无需理会条件2
+ 
+ 确认满足按y，按其他退出脚本：y
+
+ 请输入伪装域名：{你的域名}
+ 伪装域名(host)：{你的域名}
+ 
+ 
+```
+
+
+
+
+
+# 安装方法(旧版)
+
 bash <(curl -sL https://raw.githubusercontent.com/hiifeng/v2ray/main/install_v2ray.sh)<br>
 如果没有出现安装菜单，CentOS系统请输入 yum install -y curl，Ubuntu/Debian系统请输入 sudo apt install -y curl，然后再次运行上面的命令。<br>
 <br>
+
 <p>维护更新：</p>
 2022年10月24日<br>
 <p>修改VLESS启动失败bug。</p>
 2022年10月18日<br>
 1、修改纯ipv6网络环境下，申请ssl证书失败等bug。<br>
 2、修改安装V2ray最新版本v5.1.0程序异常bug。
+
+
+
