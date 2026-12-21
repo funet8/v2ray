@@ -674,22 +674,22 @@ getCert() {
 
 		if [[ "$ipv6Status" = "on" ]]; then
 			if [[ "$BT" = "false" ]]; then
-				~/.acme.sh/acme.sh   --issue -d $DOMAIN --keylength ec-256 --pre-hook "systemctl stop nginx" --post-hook "systemctl restart nginx"  --standalone --listen-v6 --insecure
+				~/.acme.sh/acme.sh   --issue -d $DOMAIN --keylength ec-384 --pre-hook "systemctl stop nginx" --post-hook "systemctl restart nginx"  --standalone --listen-v6 --insecure
 			else
-				~/.acme.sh/acme.sh   --issue -d $DOMAIN --keylength ec-256 --pre-hook "nginx -s stop || { echo -n ''; }" --post-hook "nginx -c /www/server/nginx/conf/nginx.conf || { echo -n ''; }"  --standalone --listen-v6 --insecure
+				~/.acme.sh/acme.sh   --issue -d $DOMAIN --keylength ec-384 --pre-hook "nginx -s stop || { echo -n ''; }" --post-hook "nginx -c /www/server/nginx/conf/nginx.conf || { echo -n ''; }"  --standalone --listen-v6 --insecure
 			fi
 		else
 			if [[ "$BT" = "false" ]]; then
-				~/.acme.sh/acme.sh   --issue -d $DOMAIN --keylength ec-256 --pre-hook "systemctl stop nginx" --post-hook "systemctl restart nginx"  --standalone --insecure
+				~/.acme.sh/acme.sh   --issue -d $DOMAIN --keylength ec-384 --pre-hook "systemctl stop nginx" --post-hook "systemctl restart nginx"  --standalone --insecure
 			else
-				~/.acme.sh/acme.sh   --issue -d $DOMAIN --keylength ec-256 --pre-hook "nginx -s stop || { echo -n ''; }" --post-hook "nginx -c /www/server/nginx/conf/nginx.conf || { echo -n ''; }"  --standalone --insecure
+				~/.acme.sh/acme.sh   --issue -d $DOMAIN --keylength ec-384 --pre-hook "nginx -s stop || { echo -n ''; }" --post-hook "nginx -c /www/server/nginx/conf/nginx.conf || { echo -n ''; }"  --standalone --insecure
 			fi
 		fi		
 		
-        [[ -f ~/.acme.sh/${DOMAIN}_ecc/ca.cer ]] || {
-            colorEcho $RED " 获取证书失败，请复制上面的红色文字到 https://www.hicairo.com 反馈"
+        if [[ ! -f ~/.acme.sh/${DOMAIN}_ecc/fullchain.cer || ! -f ~/.acme.sh/${DOMAIN}_ecc/${DOMAIN}.key ]]; then
+            colorEcho $RED " 获取证书失败，请根据上方 acme.sh 的红色错误提示排查（常见原因：域名未解析到本机、80/443 被占用、CA 限流）"
             exit 1
-        }
+        fi
         KEY_FILE="/etc/v2ray/${DOMAIN}.key"
 		CERT_FILE="/etc/v2ray/${DOMAIN}.pem"
         ~/.acme.sh/acme.sh  --install-cert -d $DOMAIN --ecc \
