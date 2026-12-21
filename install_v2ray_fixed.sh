@@ -12,6 +12,35 @@ colorEcho() {
     echo -e "${1}${@:2}${PLAIN}"
 }
 
+# 管道中任一命令失败即视为失败（不启用 -e，因为脚本大量依赖 grep 的返回值做判断）
+set -o pipefail
+
+# 复用已有 UUID，避免重复安装导致客户端链接失效
+getOrGenUuid() {
+    if [[ -f "$CONFIG_FILE" ]]; then
+        local old_uuid
+        old_uuid=$(grep -m1 '"id"' "$CONFIG_FILE" | cut -d: -f2 | tr -d '" ,')
+        if [[ -n "$old_uuid" ]]; then
+            printf '%s' "$old_uuid"
+            return 0
+        fi
+    fi
+    cat /proc/sys/kernel/random/uuid
+}
+
+# 复用已有 alterId
+getOrGenAlterId() {
+    if [[ -f "$CONFIG_FILE" ]]; then
+        local old_aid
+        old_aid=$(grep -m1 'alterId' "$CONFIG_FILE" | cut -d: -f2 | tr -d '" ,')
+        if [[ -n "$old_aid" ]]; then
+            printf '%s' "$old_aid"
+            return 0
+        fi
+    fi
+    shuf -i50-80 -n1
+}
+
 # 以下网站是随机从Google上找到的无广告小说网站，不喜欢请改成其他网址，以http或https开头
 # 搭建好后无法打开伪装域名，可能是反代小说网站挂了，请在网站留言，或者Github发issue，以便替换新的网站
 SITES=(
@@ -34,39 +63,63 @@ SITES=(
 
 CONFIG_FILE="/etc/v2ray/config.json"
 SERVICE_FILE="/etc/systemd/system/v2ray.service"
-OS=`hostnamectl | grep -i system | cut -d: -f2`
 
-# 检查服务器网络环境
-
+# 检查服务器网络环境（仅在需要安装的流程中调用，避免影响 uninstall/stop/showLog 等离线操作）
 checkv4v6(){
-    v6=$(curl -s6m8 api64.ipify.org -k)
-    v4=$(curl -s4m8 api64.ipify.org -k)
+    v6=$(curl -s6m8 https://api64.ipify.org)
+    v4=$(curl -s4m8 https://api64.ipify.org)
 
     # 获取服务器当前公网出口IP；在 WARP 检测分支中，此函数会在临时关闭 WARP 后执行。
     IP=$(curl -s --max-time 10 https://ifconfig.me/ip | tr -d '[:space:]')
+    [[ -z "$IP" ]] && IP=$(curl -s6m8 https://api64.ipify.org | tr -d '[:space:]')
     if [[ -z "$IP" ]]; then
         colorEcho $RED " 获取服务器公网IP失败，请检查服务器网络或 https://ifconfig.me/ip 是否可访问"
-        exit 1
+        return 1
     fi
+    return 0
 }
-colorEcho $YELLOW "正在检查VPS的IP配置环境, 请稍等..." && sleep 1
-WgcfIPv4Status=$(curl -s4m8 https://www.cloudflare.com/cdn-cgi/trace -k | grep warp | cut -d= -f2)
-WgcfIPv6Status=$(curl -s6m8 https://www.cloudflare.com/cdn-cgi/trace -k | grep warp | cut -d= -f2)
-if [[ $WgcfIPv4Status =~ "on"|"plus" ]] || [[ $WgcfIPv6Status =~ "on"|"plus" ]]; then
-    wg-quick down wgcf >/dev/null 2>&1
-    systemctl stop warp-go >/dev/null 2>&1
-    checkv4v6
-    wg-quick up wgcf >/dev/null 2>&1
-    systemctl start warp-go >/dev/null 2>&1
-else
-    checkv4v6
-    if [[ -z $v4 && -n $v6 ]]; then
-        colorEcho $GREEN "检测到为纯IPv6 VPS, 已自动添加DNS64解析服务器"
-        echo -e "nameserver 2a01:4f8:c2c:123f::1" > /etc/resolv.conf
-		ipv6Status="on"
+
+# 轻量获取公网 IP（供 showInfo 生成分享链接时使用）
+getPublicIP() {
+    [[ -n "$IP" ]] && return 0
+    IP=$(curl -s --max-time 10 https://ifconfig.me/ip | tr -d '[:space:]')
+    [[ -z "$IP" ]] && IP=$(curl -s6m8 https://api64.ipify.org | tr -d '[:space:]')
+    return 0
+}
+
+detectNetwork() {
+    colorEcho $YELLOW "正在检查VPS的IP配置环境, 请稍等..."
+    local warpStarted="false"
+    WgcfIPv4Status=$(curl -s4m8 https://www.cloudflare.com/cdn-cgi/trace | grep '^warp=' | cut -d= -f2)
+    WgcfIPv6Status=$(curl -s6m8 https://www.cloudflare.com/cdn-cgi/trace | grep '^warp=' | cut -d= -f2)
+    if [[ "$WgcfIPv4Status" =~ ^(on|plus)$ ]] || [[ "$WgcfIPv6Status" =~ ^(on|plus)$ ]]; then
+        warpStarted="true"
+        wg-quick down wgcf >/dev/null 2>&1
+        systemctl stop warp-go >/dev/null 2>&1
     fi
-fi
-sleep 3
+
+    if ! checkv4v6; then
+        # 无论是否成功都要恢复 WARP
+        [[ "$warpStarted" = "true" ]] && { wg-quick up wgcf >/dev/null 2>&1; systemctl start warp-go >/dev/null 2>&1; }
+        return 1
+    fi
+
+    [[ "$warpStarted" = "true" ]] && { wg-quick up wgcf >/dev/null 2>&1; systemctl start warp-go >/dev/null 2>&1; }
+
+    if [[ -z "$v4" && -n "$v6" ]]; then
+        ipv6Status="on"
+        colorEcho $GREEN "检测到为纯IPv6 VPS, 已启用DNS64解析"
+        # 仅在缺失时追加，避免覆盖 /etc/resolv.conf（可能是符号链接）
+        if ! grep -q '2a01:4f8:c2c:123f::1' /etc/resolv.conf 2>/dev/null; then
+            if [[ -L /etc/resolv.conf ]]; then
+                colorEcho $YELLOW " /etc/resolv.conf 为符号链接，已跳过自动修改；请手动配置 DNS64"
+            else
+                echo "nameserver 2a01:4f8:c2c:123f::1" >> /etc/resolv.conf
+            fi
+        fi
+    fi
+    return 0
+}
 
 BT="false"
 NGINX_CONF_PATH="/etc/nginx/conf.d/"
@@ -83,6 +136,8 @@ TLS="false"
 WS="false"
 XTLS="false"
 KCP="false"
+ipv6Status=""
+IP=""
 
 checkSystem() {
     result=$(id | awk '{print $1}')
@@ -198,25 +253,36 @@ normalizeVersion() {
 
 # 1: new V2Ray. 0: no. 1: yes. 2: not installed. 3: check failed.
 getVersion() {
-    if /usr/bin/v2ray/v2ray -version >/dev/null 2>&1;then
-	VER="$(/usr/bin/v2ray/v2ray -version | awk 'NR==1 {print $2}')"
-    else
-	VER="$(/usr/bin/v2ray/v2ray version | awk 'NR==1 {print $2}')"
+    local installed="false"
+    if [[ -x /usr/bin/v2ray/v2ray ]]; then
+        installed="true"
+        VER="$(/usr/bin/v2ray/v2ray -version 2>/dev/null | awk 'NR==1 {print $2}')"
+        [[ -z "$VER" ]] && VER="$(/usr/bin/v2ray/v2ray version 2>/dev/null | awk 'NR==1 {print $2}')"
+        CUR_VER="$(normalizeVersion "$VER")"
     fi
-    RETVAL=$?
-    CUR_VER="$(normalizeVersion "$(echo "$VER" | head -n 1 | cut -d " " -f2)")"
+
     TAG_URL="https://api.github.com/repos/v2fly/v2ray-core/releases/latest"
-    NEW_VER="$(normalizeVersion "$(curl -s "${TAG_URL}" --connect-timeout 10| tr ',' '\n' | grep 'tag_name' | cut -d\" -f4)")"
-    if [[ "$XTLS" = "true" ]]; then
+    local latest
+    latest=$(curl -fsL --connect-timeout 10 --max-time 20 -H 'Accept: application/vnd.github+json' "${TAG_URL}" \
+        | tr ',' '\n' | awk -F\" '/tag_name/ && !done {print $4; done=1}')
+    local curlStatus=$?
+    NEW_VER="$(normalizeVersion "$latest")"
+
+    # 兼容历史安装：从现有配置判断是否为 XTLS 版本，避免命令行 update 时误升级
+    local configXtls="false"
+    if [[ -f "$CONFIG_FILE" ]] && grep -q 'xtlsSettings' "$CONFIG_FILE"; then
+        configXtls="true"
+    fi
+    if [[ "$XTLS" = "true" || "$configXtls" = "true" ]]; then
         NEW_VER=v4.32.1
     fi
 
-    if [[ $? -ne 0 ]] || [[ $NEW_VER == "" ]]; then
+    if [[ $curlStatus -ne 0 && "$configXtls" != "true" && "$XTLS" != "true" ]] || [[ -z "$NEW_VER" ]]; then
         colorEcho $RED " 检查V2ray版本信息失败，请检查网络"
         return 3
-    elif [[ $RETVAL -ne 0 ]];then
+    elif [[ "$installed" = "false" ]]; then
         return 2
-    elif [[ $NEW_VER != $CUR_VER ]];then
+    elif [[ "$NEW_VER" != "$CUR_VER" ]]; then
         return 1
     fi
     return 0
@@ -286,8 +352,10 @@ getData() {
         while true
         do
             read -p " 请输入伪装域名：" DOMAIN
-            if [[ -z "${DOMAIN}" ]]; then
-                colorEcho ${RED} " 域名输入错误，请重新输入！"
+            if [[ ! "$DOMAIN" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?$ ]]; then
+                colorEcho ${RED} " 域名格式错误，请重新输入！"
+            elif [[ "$DOMAIN" != *.* ]]; then
+                colorEcho ${RED} " 请输入完整的域名（包含后缀），请重新输入！"
             else
                 break
             fi
@@ -300,24 +368,19 @@ getData() {
             CERT_FILE="/etc/v2ray/${DOMAIN}.pem"
             KEY_FILE="/etc/v2ray/${DOMAIN}.key"
         else
-            # 根据 ifconfig.me 返回的公网IP地址类型，选择对应的 ping 协议族。
+            # 使用 getent 直接查询 DNS，避免 ping 在不同实现下输出格式不一致导致误判
             if [[ "$IP" == *:* ]]; then
-                PING_FAMILY="-6"
+                DOMAIN_IP=$(getent ahostsv6 "$DOMAIN" 2>/dev/null | awk '{print $1; exit}' | tr -d '[:space:]')
             else
-                PING_FAMILY="-4"
+                DOMAIN_IP=$(getent ahostsv4 "$DOMAIN" 2>/dev/null | awk '{print $1; exit}' | tr -d '[:space:]')
             fi
+            [[ -z "$DOMAIN_IP" ]] && DOMAIN_IP=$(getent hosts "$DOMAIN" 2>/dev/null | awk '{print $1; exit}' | tr -d '[:space:]')
 
-            # ping 即使收不到 ICMP 回包，也会先输出 DNS 解析到的地址；
-            # 因此这里只提取 ping 首行括号中的 IP，不依赖 ping 成功收到回包。
-            DOMAIN_IP=$(ping "$PING_FAMILY" -c 1 -W 3 "$DOMAIN" 2>&1 \
-                | sed -n '1s/^[^(]*(\([^)]*\)).*/\1/p' \
-                | tr -d '[:space:]')
-
-            colorEcho ${BLUE}  "${DOMAIN} ping解析结果："
+            colorEcho ${BLUE}  "${DOMAIN} DNS解析结果："
             if [[ -n "$DOMAIN_IP" ]]; then
                 echo "$DOMAIN_IP"
             else
-                colorEcho ${YELLOW} " ping 未能解析该域名，请检查域名DNS和服务器网络"
+                colorEcho ${YELLOW} " 未能解析该域名，请检查域名DNS和服务器网络"
                 colorEcho ${RED}  " 域名未解析到当前服务器公网IP(${IP})!"
                 exit 1
             fi
@@ -339,21 +402,17 @@ getData() {
         else
             read -p " 请输入v2ray监听端口[100-65535的一个数字]：" PORT
             [[ -z "${PORT}" ]] && PORT=`shuf -i200-65000 -n1`
-            if [[ "${PORT:0:1}" = "0" ]]; then
-                colorEcho ${RED}  " 端口不能以0开头"
-                exit 1
-            fi
         fi
         colorEcho ${BLUE}  " v2ray端口：$PORT"
     else
         read -p " 请输入Nginx监听端口[100-65535的一个数字，默认443]：" PORT
         [[ -z "${PORT}" ]] && PORT=443
-        if [ "${PORT:0:1}" = "0" ]; then
-            colorEcho ${BLUE}  " 端口不能以0开头"
-            exit 1
-        fi
         colorEcho ${BLUE}  " Nginx端口：$PORT"
         V2PORT=`shuf -i10000-65000 -n1`
+    fi
+    if [[ ! "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 100 || PORT > 65535 )); then
+        colorEcho ${RED}  " 端口必须是 100-65535 之间的数字！"
+        exit 1
     fi
 
     if [[ "$KCP" = "true" ]]; then
@@ -392,8 +451,21 @@ getData() {
 
     if [[ "$TROJAN" = "true" ]]; then
         echo ""
-        read -p " 请设置trojan密码（不输则随机生成）:" PASSWORD
-        [[ -z "$PASSWORD" ]] && PASSWORD=`cat /dev/urandom | tr -dc 'a-zA-Z0-9' | fold -w 16 | head -n 1`
+        while true
+        do
+            read -p " 请设置trojan密码（不输则随机生成）:" PASSWORD
+            if [[ -z "$PASSWORD" ]]; then
+                PASSWORD=`cat /dev/urandom | tr -dc 'a-zA-Z0-9' | fold -w 16 | head -n 1`
+                break
+            fi
+            # 白名单：仅允许字母数字及常见安全符号，排除会破坏 JSON 或在 heredoc 中被展开的字符
+            local pwdRe='^[a-zA-Z0-9._~!@#%^&*()+=:/?-]+$'
+            if [[ "$PASSWORD" =~ $pwdRe ]]; then
+                break
+            else
+                colorEcho ${RED} " 密码只能包含字母、数字及 ._~!@#%^&*()+=:/?- 等字符，请重新输入！"
+            fi
+        done
         colorEcho $BLUE " trojan密码：$PASSWORD"
     fi
 
@@ -433,6 +505,8 @@ getData() {
                 colorEcho ${RED}  " 伪装路径必须以/开头！"
             elif [[ "${WSPATH}" = "/" ]]; then
                 colorEcho ${RED}   " 不能使用根路径！"
+            elif [[ ! "$WSPATH" =~ ^/[a-zA-Z0-9._/-]+$ ]]; then
+                colorEcho ${RED}  " 路径只能包含字母、数字、点、下划线和斜杠！"
             else
                 break
             fi
@@ -476,11 +550,9 @@ getData() {
                 ;;
             5)
                 read -p " 请输入反代站点(以http或者https开头)：" PROXY_URL
-                if [[ -z "$PROXY_URL" ]]; then
-                    colorEcho $RED " 请输入反代网站！"
-                    exit 1
-                elif [[ "${PROXY_URL:0:4}" != "http" ]]; then
-                    colorEcho $RED " 反代网站必须以http或https开头！"
+                local proxyRe='^https?://[a-zA-Z0-9._~:/?#&()*+,;=%-]+$'
+                if [[ ! "$PROXY_URL" =~ $proxyRe ]]; then
+                    colorEcho $RED " 反代网站格式错误，必须以 http:// 或 https:// 开头且不含引号、空格或反斜杠！"
                     exit 1
                 fi
                 ;;
@@ -547,8 +619,16 @@ module_hotfixes=true' > /etc/yum.repos.d/nginx.repo
 
 startNginx() {
     if [[ "$BT" = "false" ]]; then
+        if ! nginx -t >/dev/null 2>&1; then
+            colorEcho $RED " Nginx配置校验失败，请检查 ${NGINX_CONF_PATH} 下的配置"
+            return 1
+        fi
         systemctl start nginx
     else
+        if ! nginx -c /www/server/nginx/conf/nginx.conf -t >/dev/null 2>&1; then
+            colorEcho $RED " Nginx配置校验失败，请检查 ${NGINX_CONF_PATH} 下的配置"
+            return 1
+        fi
         nginx -c /www/server/nginx/conf/nginx.conf
     fi
 }
@@ -566,10 +646,10 @@ stopNginx() {
 
 getCert() {
     mkdir -p /etc/v2ray
-    if [[ -z ${CERT_FILE+x} ]]; then
+    if [[ -z "$CERT_FILE" ]]; then
         stopNginx
         sleep 2
-        res=`netstat -ntlp| grep -E ':80 |:443 '`
+        res=`ss -ntlp 2>/dev/null | grep -E ':80 |:443 '`
         if [[ "${res}" != "" ]]; then
             colorEcho ${RED}  " 其他进程占用了80或443端口，请先关闭再运行一键脚本"
             echo " 端口占用信息如下："
@@ -715,10 +795,9 @@ server {
     charset utf-8;
 
     # ssl配置
-    ssl_protocols TLSv1.1 TLSv1.2;
-    ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256:ECDHE:ECDH:AES:HIGH:!NULL:!aNULL:!MD5:!ADH:!RC4;
-    ssl_ecdh_curve secp384r1;
-    ssl_prefer_server_ciphers on;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+    ssl_prefer_server_ciphers off;
     ssl_session_cache shared:SSL:10m;
     ssl_session_timeout 10m;
     ssl_session_tickets off;
@@ -773,99 +852,95 @@ setSelinux() {
 }
 
 setFirewall() {
-    res=`which firewall-cmd 2>/dev/null`
-    if [[ $? -eq 0 ]]; then
-        systemctl status firewalld > /dev/null 2>&1
-        if [[ $? -eq 0 ]];then
-            firewall-cmd --permanent --add-service=http
-            firewall-cmd --permanent --add-service=https
-            if [[ "$PORT" != "443" ]]; then
-                firewall-cmd --permanent --add-port=${PORT}/tcp
-                firewall-cmd --permanent --add-port=${PORT}/udp
-            fi
-            firewall-cmd --reload
-        else
-            nl=`iptables -nL | nl | grep FORWARD | awk '{print $1}'`
-            if [[ "$nl" != "3" ]]; then
-                iptables -I INPUT -p tcp --dport 80 -j ACCEPT
-                iptables -I INPUT -p tcp --dport 443 -j ACCEPT
-                if [[ "$PORT" != "443" ]]; then
-                    iptables -I INPUT -p tcp --dport ${PORT} -j ACCEPT
-                    iptables -I INPUT -p udp --dport ${PORT} -j ACCEPT
-                fi
-            fi
+    local needPort="false"
+    [[ "$PORT" != "443" ]] && needPort="true"
+
+    if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; then
+        firewall-cmd --permanent --add-service=http >/dev/null 2>&1
+        firewall-cmd --permanent --add-service=https >/dev/null 2>&1
+        if [[ "$needPort" = "true" ]]; then
+            firewall-cmd --permanent --add-port=${PORT}/tcp >/dev/null 2>&1
+            firewall-cmd --permanent --add-port=${PORT}/udp >/dev/null 2>&1
         fi
-    else
-        res=`which iptables 2>/dev/null`
-        if [[ $? -eq 0 ]]; then
-            nl=`iptables -nL | nl | grep FORWARD | awk '{print $1}'`
-            if [[ "$nl" != "3" ]]; then
-                iptables -I INPUT -p tcp --dport 80 -j ACCEPT
-                iptables -I INPUT -p tcp --dport 443 -j ACCEPT
-                if [[ "$PORT" != "443" ]]; then
-                    iptables -I INPUT -p tcp --dport ${PORT} -j ACCEPT
-                    iptables -I INPUT -p udp --dport ${PORT} -j ACCEPT
-                fi
-            fi
-        else
-            res=`which ufw 2>/dev/null`
-            if [[ $? -eq 0 ]]; then
-                res=`ufw status | grep -i inactive`
-                if [[ "$res" = "" ]]; then
-                    ufw allow http/tcp
-                    ufw allow https/tcp
-                    if [[ "$PORT" != "443" ]]; then
-                        ufw allow ${PORT}/tcp
-                        ufw allow ${PORT}/udp
-                    fi
-                fi
-            fi
+        firewall-cmd --reload >/dev/null 2>&1
+        colorEcho $BLUE " 已配置 firewalld"
+        return 0
+    fi
+
+    if command -v iptables >/dev/null 2>&1; then
+        # 使用 -C 检查规则是否已存在，避免重复插入
+        iptables -C INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport 80 -j ACCEPT
+        iptables -C INPUT -p tcp --dport 443 -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport 443 -j ACCEPT
+        if [[ "$needPort" = "true" ]]; then
+            iptables -C INPUT -p tcp --dport ${PORT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p tcp --dport ${PORT} -j ACCEPT
+            iptables -C INPUT -p udp --dport ${PORT} -j ACCEPT 2>/dev/null || iptables -I INPUT -p udp --dport ${PORT} -j ACCEPT
         fi
+        # 尝试持久化规则（若系统提供相应工具）
+        if command -v netfilter-persistent >/dev/null 2>&1; then
+            netfilter-persistent save >/dev/null 2>&1
+        elif command -v iptables-save >/dev/null 2>&1 && [[ -d /etc/iptables ]]; then
+            iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+        fi
+        colorEcho $BLUE " 已配置 iptables"
+        return 0
+    fi
+
+    if command -v ufw >/dev/null 2>&1 && ufw status | grep -qi active; then
+        ufw allow http/tcp >/dev/null 2>&1
+        ufw allow https/tcp >/dev/null 2>&1
+        if [[ "$needPort" = "true" ]]; then
+            ufw allow ${PORT}/tcp >/dev/null 2>&1
+            ufw allow ${PORT}/udp >/dev/null 2>&1
+        fi
+        colorEcho $BLUE " 已配置 ufw"
     fi
 }
 
 installBBR() {
+    INSTALL_BBR=false
     if [[ "$NEED_BBR" != "y" ]]; then
-        INSTALL_BBR=false
         return
     fi
-    result=$(lsmod | grep bbr)
-    if [[ "$result" != "" ]]; then
-        colorEcho $BLUE " BBR模块已安装"
-        INSTALL_BBR=false
+    if grep -q '^net.ipv4.tcp_congestion_control=bbr' /etc/sysctl.conf 2>/dev/null; then
+        colorEcho $BLUE " BBR配置已存在"
         return
     fi
-    res=`hostnamectl | grep -i openvz`
-    if [[ "$res" != "" ]]; then
+    if hostnamectl 2>/dev/null | grep -qi openvz; then
         colorEcho $BLUE " openvz机器，跳过安装"
-        INSTALL_BBR=false
-        return
-    fi
-    
-    echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
-    echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
-    sysctl -p
-    result=$(lsmod | grep bbr)
-    if [[ "$result" != "" ]]; then
-        colorEcho $GREEN " BBR模块已启用"
-        INSTALL_BBR=false
         return
     fi
 
-    colorEcho $BLUE " 安装BBR模块..."
+    # 仅在配置中缺失时追加，避免重复写入
+    grep -q '^net.core.default_qdisc=fq' /etc/sysctl.conf 2>/dev/null || echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
+    grep -q '^net.ipv4.tcp_congestion_control=bbr' /etc/sysctl.conf 2>/dev/null || echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
+    sysctl -p >/dev/null 2>&1
+
+    if lsmod 2>/dev/null | grep -q bbr; then
+        colorEcho $GREEN " BBR模块已启用"
+        return
+    fi
+
+    colorEcho $BLUE " 当前内核不支持BBR，尝试升级内核..."
     if [[ "$PMT" = "yum" ]]; then
-            rpm --import https://www.elrepo.org/RPM-GPG-KEY-elrepo.org
-            rpm -Uvh http://www.elrepo.org/elrepo-release-7.0-4.el7.elrepo.noarch.rpm
-            $CMD_INSTALL --enablerepo=elrepo-kernel kernel-ml
-            $CMD_REMOVE kernel-3.*
-            grub2-set-default 0
-            echo "tcp_bbr" >> /etc/modules-load.d/modules.conf
+        rpm --import https://www.elrepo.org/RPM-GPG-KEY-elrepo.org 2>/dev/null
+        rpm -Uvh http://www.elrepo.org/elrepo-release-7.0-4.el7.elrepo.noarch.rpm 2>/dev/null || true
+        if $CMD_INSTALL --enablerepo=elrepo-kernel kernel-ml; then
+            grep -q '^tcp_bbr' /etc/modules-load.d/modules.conf 2>/dev/null || echo "tcp_bbr" >> /etc/modules-load.d/modules.conf
+            if command -v grub2-set-default >/dev/null 2>&1; then
+                grub2-set-default 0
+            fi
             INSTALL_BBR=true
+        else
+            colorEcho $YELLOW " 内核升级失败，已跳过BBR；请手动升级内核后执行 sysctl -p"
+        fi
     else
-        $CMD_INSTALL --install-recommends linux-generic-hwe-16.04
-        grub-set-default 0
-        echo "tcp_bbr" >> /etc/modules-load.d/modules.conf
-        INSTALL_BBR=true
+        # 使用通用 meta 包，避免写死已过时的 16.04 版本号
+        if $CMD_INSTALL linux-generic; then
+            grep -q '^tcp_bbr' /etc/modules-load.d/modules.conf 2>/dev/null || echo "tcp_bbr" >> /etc/modules-load.d/modules.conf
+            INSTALL_BBR=true
+        else
+            colorEcho $YELLOW " 内核升级失败，已跳过BBR；请手动升级内核后执行 sysctl -p"
+        fi
     fi
 }
 
@@ -874,16 +949,37 @@ installV2ray() {
     mkdir -p /tmp/v2ray
     DOWNLOAD_LINK="https://github.com/v2fly/v2ray-core/releases/download/${NEW_VER}/v2ray-linux-$(archAffix).zip"
     colorEcho $BLUE " 下载V2Ray: ${DOWNLOAD_LINK}"
-    curl -L -H "Cache-Control: no-cache" -o /tmp/v2ray/v2ray.zip ${DOWNLOAD_LINK}
-    if [ $? != 0 ];then
+    if ! curl -fL --retry 3 --connect-timeout 15 -H "Cache-Control: no-cache" -o /tmp/v2ray/v2ray.zip "${DOWNLOAD_LINK}"; then
         colorEcho $RED " 下载V2ray文件失败，请检查服务器网络设置"
         exit 1
     fi
+
+    # 校验压缩包 SHA256（若发行版提供 .dgst 校验文件）
+    if curl -fsL --connect-timeout 10 -o /tmp/v2ray/v2ray.dgst "${DOWNLOAD_LINK}.dgst"; then
+        EXPECT_SHA=$(grep -i 'SHA256' /tmp/v2ray/v2ray.dgst | awk '{print $NF}' | tr -d '[:space:]')
+        ACTUAL_SHA=$(sha256sum /tmp/v2ray/v2ray.zip | awk '{print $1}')
+        if [[ -n "$EXPECT_SHA" && "$EXPECT_SHA" != "$ACTUAL_SHA" ]]; then
+            colorEcho $RED " V2ray压缩包校验失败，已终止安装"
+            exit 1
+        fi
+    fi
+
     v2ray_start_config="run -c"
-    mkdir -p '/etc/v2ray' '/var/log/v2ray' && \
-    unzip /tmp/v2ray/v2ray.zip -d /tmp/v2ray
+    mkdir -p '/etc/v2ray' '/var/log/v2ray'
+    if ! unzip -oq /tmp/v2ray/v2ray.zip -d /tmp/v2ray; then
+        colorEcho $RED " V2ray压缩包解压失败，文件可能不完整"
+        exit 1
+    fi
+    if [[ ! -f /tmp/v2ray/v2ray ]]; then
+        colorEcho $RED " V2ray压缩包中缺少可执行文件"
+        exit 1
+    fi
     mkdir -p /usr/bin/v2ray
-    cp /tmp/v2ray/v2ray /usr/bin/v2ray/; cp /tmp/v2ray/geo* /usr/bin/v2ray/;
+    cp -f /tmp/v2ray/v2ray /usr/bin/v2ray/
+    # 部分架构的包不含 geo 数据文件，缺失时跳过而不是报错
+    if compgen -G "/tmp/v2ray/geo*" > /dev/null; then
+        cp -f /tmp/v2ray/geo* /usr/bin/v2ray/
+    fi
     chmod +x '/usr/bin/v2ray/v2ray' || {
     colorEcho $RED " V2ray安装失败"
     exit 1
@@ -1025,8 +1121,8 @@ EOF
 }
 
 vmessConfig() {
-    local uuid="$(cat '/proc/sys/kernel/random/uuid')"
-    local alterid=`shuf -i50-80 -n1`
+    local uuid="$(getOrGenUuid)"
+    local alterid="$(getOrGenAlterId)"
     cat > $CONFIG_FILE<<-EOF
 {
   "inbounds": [{
@@ -1055,8 +1151,8 @@ EOF
 }
 
 vmessKCPConfig() {
-    local uuid="$(cat '/proc/sys/kernel/random/uuid')"
-    local alterid=`shuf -i50-80 -n1`
+    local uuid="$(getOrGenUuid)"
+    local alterid="$(getOrGenAlterId)"
     cat > $CONFIG_FILE<<-EOF
 {
   "inbounds": [{
@@ -1097,7 +1193,7 @@ EOF
 }
 
 vmessTLSConfig() {
-    local uuid="$(cat '/proc/sys/kernel/random/uuid')"
+    local uuid="$(getOrGenUuid)"
     cat > $CONFIG_FILE<<-EOF
 {
   "inbounds": [{
@@ -1141,7 +1237,7 @@ EOF
 }
 
 vmessWSConfig() {
-    local uuid="$(cat '/proc/sys/kernel/random/uuid')"
+    local uuid="$(getOrGenUuid)"
     cat > $CONFIG_FILE<<-EOF
 {
   "inbounds": [{
@@ -1181,7 +1277,7 @@ EOF
 }
 
 vlessTLSConfig() {
-    local uuid="$(cat '/proc/sys/kernel/random/uuid')"
+    local uuid="$(getOrGenUuid)"
     cat > $CONFIG_FILE<<-EOF
 {
   "inbounds": [{
@@ -1234,7 +1330,7 @@ EOF
 }
 
 vlessXTLSConfig() {
-    local uuid="$(cat '/proc/sys/kernel/random/uuid')"
+    local uuid="$(getOrGenUuid)"
     cat > $CONFIG_FILE<<-EOF
 {
   "inbounds": [{
@@ -1288,7 +1384,7 @@ EOF
 }
 
 vlessWSConfig() {
-    local uuid="$(cat '/proc/sys/kernel/random/uuid')"
+    local uuid="$(getOrGenUuid)"
     cat > $CONFIG_FILE<<-EOF
 {
   "inbounds": [{
@@ -1328,7 +1424,7 @@ EOF
 }
 
 vlessKCPConfig() {
-    local uuid="$(cat '/proc/sys/kernel/random/uuid')"
+    local uuid="$(getOrGenUuid)"
     cat > $CONFIG_FILE<<-EOF
 {
   "inbounds": [{
@@ -1419,6 +1515,16 @@ configV2ray() {
 }
 
 install() {
+    if [[ -f "$CONFIG_FILE" ]]; then
+        colorEcho $YELLOW " 检测到已安装的V2ray，重新安装会保留原有UUID但覆盖其他配置"
+        read -p " 是否继续？[y/N]：" answer
+        [[ "${answer,,}" != "y" ]] && return 0
+    fi
+    if ! detectNetwork; then
+        colorEcho $RED " 网络环境检测失败，已取消安装"
+        return 1
+    fi
+
     getData
 
     $PMT clean all
@@ -1435,12 +1541,16 @@ install() {
         exit 1
     fi
 
-    installNginx
+    NEED_NGINX="false"
+    if [[ "$TLS" = "true" || "$XTLS" = "true" || "$(needNginx)" = "yes" ]]; then
+        NEED_NGINX="true"
+        installNginx
+    fi
     setFirewall
     if [[ "$TLS" = "true" || "$XTLS" = "true" ]]; then
         getCert
     fi
-    configNginx
+    [[ "$NEED_NGINX" = "true" ]] && configNginx
 
     colorEcho $BLUE " 安装V2ray..."
     getVersion
@@ -1467,12 +1577,10 @@ install() {
 
 bbrReboot() {
     if [[ "${INSTALL_BBR}" == "true" ]]; then
-        echo  
-        echo " 为使BBR模块生效，系统将在30秒后重启"
-        echo  
-        echo -e " 您可以按 ctrl + c 取消重启，稍后输入 ${RED}reboot${PLAIN} 重启系统"
-        sleep 30
-        reboot
+        echo
+        colorEcho $YELLOW " 内核已升级，为使BBR生效，请在方便时手动执行 reboot 重启系统"
+        colorEcho $BLUE " 重启后执行：sysctl -p && lsmod | grep bbr 确认已启用"
+        echo
     fi
 }
 
@@ -1519,6 +1627,8 @@ uninstall() {
         rm -rf $SERVICE_FILE
         rm -rf /etc/v2ray
         rm -rf /usr/bin/v2ray
+        rm -rf /var/log/v2ray
+        systemctl daemon-reload
 
         if [[ "$BT" = "false" ]]; then
             systemctl disable nginx
@@ -1545,8 +1655,10 @@ start() {
         colorEcho $RED " V2ray未安装，请先安装！"
         return
     fi
-    stopNginx
-    startNginx
+    if [[ "$(configNeedNginx)" = "yes" ]] || grep -q 'serverName' "$CONFIG_FILE" 2>/dev/null; then
+        stopNginx
+        startNginx
+    fi
     systemctl restart v2ray
     sleep 2
     port=`grep port $CONFIG_FILE| head -n 1| cut -d: -f2| tr -d \",' '`
@@ -1559,7 +1671,9 @@ start() {
 }
 
 stop() {
-    stopNginx
+    if [[ -f "$CONFIG_FILE" ]] && { [[ "$(configNeedNginx)" = "yes" ]] || grep -q 'serverName' "$CONFIG_FILE" 2>/dev/null; }; then
+        stopNginx
+    fi
     systemctl stop v2ray
     colorEcho $BLUE " V2ray停止成功"
 }
@@ -1723,7 +1837,7 @@ outputVmessWS() {
     raw="{
   \"v\":\"2\",
   \"ps\":\"\",
-  \"add\":\"$IP\",
+  \"add\":\"${domain}\",
   \"port\":\"${port}\",
   \"id\":\"${uid}\",
   \"aid\":\"$alterid\",
@@ -1736,7 +1850,7 @@ outputVmessWS() {
     link=`echo -n ${raw} | base64 -w 0`
     link="vmess://${link}"
 
-    echo -e "   ${BLUE}IP(address): ${PLAIN} ${RED}${IP}${PLAIN}"
+    echo -e "   ${BLUE}域名(address): ${PLAIN} ${RED}${domain}${PLAIN}"
     echo -e "   ${BLUE}端口(port)：${PLAIN}${RED}${port}${PLAIN}"
     echo -e "   ${BLUE}id(uuid)：${PLAIN}${RED}${uid}${PLAIN}"
     echo -e "   ${BLUE}额外id(alterid)：${PLAIN} ${RED}${alterid}${PLAIN}"
@@ -1757,6 +1871,7 @@ showInfo() {
         return
     fi
 
+    getPublicIP
     echo ""
     echo -n -e " ${BLUE}V2ray运行状态：${PLAIN}"
     statusText
@@ -1838,7 +1953,33 @@ showLog() {
     journalctl -xen -u v2ray --no-pager
 }
 
+# 每次进入菜单操作时重置协议标志，避免上一次选择污染下一次安装
+resetFlags() {
+    VLESS="false"
+    TROJAN="false"
+    TLS="false"
+    WS="false"
+    XTLS="false"
+    KCP="false"
+    CERT_FILE=""
+    KEY_FILE=""
+    DOMAIN=""
+    PASSWORD=""
+    WSPATH=""
+    PROXY_URL=""
+    PORT=""
+    V2PORT=""
+    NEED_BBR=""
+    INSTALL_BBR="false"
+    NEED_NGINX="false"
+    IP=""
+    ipv6Status=""
+}
+
 menu() {
+    while true
+    do
+    resetFlags
     clear
     echo "#############################################################"
     echo -e "#                   ${RED}v2ray一键安装脚本${PLAIN}                       #"
@@ -1956,9 +2097,11 @@ menu() {
             ;;
         *)
             colorEcho $RED " 请选择正确的操作！"
-            exit 1
             ;;
     esac
+    echo ""
+    read -p " 按回车键返回菜单..." dummy
+    done
 }
 
 checkSystem
